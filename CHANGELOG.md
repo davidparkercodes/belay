@@ -2,9 +2,26 @@
 
 All notable changes to Belay are documented here.
 
-## Unreleased
+## v1.11.0 - 2026-12-12
+
+### Added
+- **Model and effort on every event** -- `belay record` and `belay checkpoint` take `--model` and `--effort`, and the Claude Code hooks pass the model and effort level of every tool call, so a session that switches models with `/model` mid-way, or a subagent running on another model, is visible per event. The session keeps the main agent's latest model and effort.
+- **Subagent lineage** -- events carry `agent_id`, `agent_type` and `parent_session_id`. A Claude Code subagent's edits stay in the session that spawned it, tagged with the subagent, and `GET /api/sessions/:id` lists the session's `subagents` (id, type, model, event count) and `child_sessions` (sessions that declared it as their parent with `--parent-session`).
+- **Line counts and editing tool on file events** -- every create, modify and delete carries `lines_added` and `lines_removed`, counted by the daemon against the file's last known content (`has_diff_stats` says they were counted; binary and very large files are skipped), and `edit_tool` names what made the change: `Edit`, `Write` and `NotebookEdit` from the record hook, and `Bash` for files a shell command writes, which the pre-bash checkpoint announces to the daemon. When the hook confirms a write the watcher already recorded, the stored event takes the hook's context instead of the hook's report being dropped.
+- **Git branch and HEAD per session** -- sessions record `git_branch` and `git_head` when they start.
+- **Session titles and readable names** -- the first prompt becomes the session `title` (shortened to one line), and sessions expose `display_name` such as `Opus, high, Fix the login redirect`. `belay sessions` shows it in a NAME column and `belay sessions show` adds the model, effort, git state and parent, plus line counts and editing tool per event.
+- **Real events on `/api/stream`** -- the stream now sends `file_event` (the full event), `git_event`, `event_updated`, `session_start` and `session_end` instead of only `connected`, plus a keepalive comment every 25 seconds.
+- **Cursors** -- every indexed event and every session start and end gets a cursor that only grows. `GET /api/events?since=<cursor>` pages in cursor order and returns `next_cursor`; `GET /api/stream?since=<cursor>` (or an SSE `Last-Event-ID`) replays everything after the cursor and then goes live without repeating anything, and a subscriber that falls behind is caught up from the index rather than silently losing messages. Existing events get cursors in time order on first start.
+- **Session info from hooks** -- `belay sessions link` (and `POST /api/sessions/link`) take `--title`, `--lifecycle start|end`, `--cwd` and the context flags, with the PID optional when any are given. The Claude Code hook uses them on `SessionStart`, `SessionEnd` and `UserPromptSubmit`; add those events to your hook settings (see the README). Session metadata is also written to the event log, so `belay rebuild-index` keeps titles, models and git state.
+
+### Changed
+- **`sessions` tables show NAME instead of LABEL** -- a user label still wins; otherwise the model, effort and title.
+- **Session metadata merges on update** -- writing a session no longer replaces metadata another writer set (a link, a title, git state) with a stale copy.
 
 ### Fixed
+- **Agent process links from detached hooks** -- the Claude Code record hook runs `belay` in the background, which then outlived the hook and could not find the agent among its parents, so shell writes were only attributed to the agent process session (`claude-pid-N`) and never linked to the tool's session id. The hook now passes the agent PID with `--pid` (Claude Code's `CLAUDE_PID`).
+- **Agent detection on command lines that mention Belay** -- the agent-ancestor check parsed a bare command line as if it had PID columns, and rejected any command line containing "belay" anywhere, including a prompt passed on the command line. It now checks only the executable and its script.
+- **Process session start times** -- `ps` start times were read as UTC instead of local time, so process sessions could look hours older than they were.
 - **Pre-bash hook finds `belay` on PATH first** -- `hooks/belay-pre-bash.sh` preferred a `bin/belay` next to the hooks over the `belay` on PATH and never looked in `~/.local/bin` or Linuxbrew, so a standard install could be shadowed by a stale source build or not found at all. It now resolves `belay` the same way the record hook does.
 
 ## v1.10.0 - 2026-10-31

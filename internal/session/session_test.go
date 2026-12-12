@@ -587,6 +587,9 @@ func TestIsClaudeProcess(t *testing.T) {
 		{"1234 5678 /usr/bin/belay daemon start", false}, // belay excluded
 		{"1234 5678 Claude Desktop", true},
 		{"1234 5678 vim main.go", false},
+		{"1234 5678 /home/u/.local/bin/claude -p --system-prompt see /opt/belay/hooks for details", true},
+		{"1234 5678 node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js --resume", true},
+		{"1234 5678 python3 tool.py --note @anthropic-ai/claude-code", false},
 	}
 
 	for _, tt := range tests {
@@ -859,6 +862,15 @@ func TestFindClaudeAncestor_PID1(t *testing.T) {
 	}
 }
 
+func TestIsClaudeCommand_BareCommandLine(t *testing.T) {
+	if !isClaudeCommand("/home/u/.local/bin/claude --output-format stream-json --verbose") {
+		t.Fatal("a bare claude command line (no pid columns) must be recognized")
+	}
+	if isClaudeCommand("/usr/local/bin/belay record f.go --tool claude") {
+		t.Fatal("belay itself must never count as the agent")
+	}
+}
+
 func TestFindClaudeAncestor_PID0(t *testing.T) {
 	result := findClaudeAncestor(0)
 	if result != 0 {
@@ -877,7 +889,7 @@ func TestFindClaudeAncestor_OwnPID(t *testing.T) {
 	// If a Claude ancestor was found, verify the command contains "claude"
 	if result > 0 {
 		cmd := getProcessCommand(result)
-		if !isClaudeProcess(cmd) {
+		if !isClaudeCommand(cmd) {
 			t.Errorf("findClaudeAncestor returned PID %d but its command %q is not a Claude process", result, cmd)
 		}
 	}

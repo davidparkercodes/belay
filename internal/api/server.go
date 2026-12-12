@@ -73,13 +73,14 @@ type Server struct {
 	onRecord RecordHandler
 
 	subscribersMu sync.RWMutex
-	subscribers   map[string]chan *EventMessage
+	subscribers   map[string]*subscriber
 }
 
 // EventMessage is the payload sent to SSE subscribers.
 type EventMessage struct {
 	Type      string      `json:"type"`
 	Timestamp int64       `json:"timestamp"`
+	Cursor    int64       `json:"cursor,omitempty"`
 	Data      interface{} `json:"data"`
 }
 
@@ -94,7 +95,7 @@ func New(cfg *config.Config, idx *index.Index, objStore *store.Store, registry *
 		onRecord:      onRecord,
 		version:       version,
 		watcherHealth: watcherHealth,
-		subscribers:   make(map[string]chan *EventMessage),
+		subscribers:   make(map[string]*subscriber),
 	}
 }
 
@@ -211,10 +212,11 @@ func (s *Server) Stop() error {
 func (s *Server) Broadcast(msg *EventMessage) {
 	s.subscribersMu.RLock()
 	defer s.subscribersMu.RUnlock()
-	for _, ch := range s.subscribers {
+	for _, sub := range s.subscribers {
 		select {
-		case ch <- msg:
+		case sub.ch <- msg:
 		default:
+			sub.lagged.Store(true)
 		}
 	}
 }
@@ -243,7 +245,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	q := &index.Query{}
 
 	if v := r.URL.Query().Get("since"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
+		if c, ok := parseCursor(v); ok {
+			q.ByCursor = true
+			q.AfterCursor = c
+		} else if d, err := time.ParseDuration(v); err == nil {
 			q.Since = time.Now().Add(-d).UnixNano()
 		}
 	}
@@ -300,10 +305,35 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, map[string]interface{}{
+	resp := map[string]interface{}{
 		"events": events,
 		"count":  len(events),
-	})
+	}
+	if q.ByCursor {
+		next := q.AfterCursor
+		if len(events) > 0 {
+			next = events[len(events)-1].Cursor
+		} else if latest, err := s.idx.LatestCursor(); err == nil && latest < next {
+			next = latest
+		}
+		resp["next_cursor"] = next
+	}
+	writeJSON(w, resp)
+}
+
+// parseCursor accepts a bare non-negative integer as a feed cursor; anything else
+// (such as a duration like "1h") is not a cursor.
+func parseCursor(v string) (int64, bool) {
+	if v == "" {
+		return 0, false
+	}
+	for _, c := range v {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	return n, err == nil
 }
 
 func (s *Server) handleEventByID(w http.ResponseWriter, r *http.Request) {
@@ -385,7 +415,21 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	sess.EventCount = eventCount
 	fileCount, _ := s.idx.CountSessionFiles(id)
 	sess.FilesChanged = fileCount
-	writeJSON(w, sess.ToJSON())
+	agents, _ := s.idx.SessionAgents(id)
+	if agents == nil {
+		agents = []index.SessionAgent{}
+	}
+	children, _ := s.idx.ChildSessions(id)
+	if children == nil {
+		children = []string{}
+	}
+	writeJSON(w, sessionDetail{SessionJSON: sess.ToJSON(), Subagents: agents, ChildSessions: children})
+}
+
+type sessionDetail struct {
+	schema.SessionJSON
+	Subagents     []index.SessionAgent `json:"subagents"`
+	ChildSessions []string             `json:"child_sessions"`
 }
 
 func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
@@ -687,6 +731,7 @@ type RecordRequest struct {
 	SessionID string `json:"session_id,omitempty"`
 	ToolName  string `json:"tool_name,omitempty"`
 	PID       int    `json:"pid,omitempty"`
+	schema.Context
 }
 
 // SessionLinkRequest ties an agent process to the tool's own session id so
@@ -695,6 +740,32 @@ type SessionLinkRequest struct {
 	SessionID string `json:"session_id"`
 	PID       int    `json:"pid"`
 	ToolName  string `json:"tool_name,omitempty"`
+
+	// Optional session info; any of these makes PID optional.
+	Title            string `json:"title,omitempty"`
+	Lifecycle        string `json:"lifecycle,omitempty"`
+	WorkingDirectory string `json:"working_directory,omitempty"`
+	schema.Context
+}
+
+// SessionInfo is what a tool hook can announce about a session besides its process.
+type SessionInfo struct {
+	SessionID        string
+	ToolName         string
+	WorkingDirectory string
+	Title            string
+	// Lifecycle is "start", "end" or empty.
+	Lifecycle string
+	schema.Context
+}
+
+func (r SessionLinkRequest) hasInfo() bool {
+	return r.Title != "" || r.Lifecycle != "" || !r.Context.Empty()
+}
+
+// SessionInfoUpdater is implemented by the daemon to apply announced session info.
+type SessionInfoUpdater interface {
+	UpdateSessionInfo(info SessionInfo) (*schema.Session, error)
 }
 
 // SessionLinker is implemented by the daemon to persist process-to-session links.
@@ -721,8 +792,12 @@ func (s *Server) handleSessionLink(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
-	if req.SessionID == "" || req.PID <= 0 {
+	if req.SessionID == "" || (req.PID <= 0 && !req.hasInfo()) {
 		writeError(w, http.StatusBadRequest, "session_id and pid are required")
+		return
+	}
+	if req.Lifecycle != "" && req.Lifecycle != "start" && req.Lifecycle != "end" {
+		writeError(w, http.StatusBadRequest, "lifecycle must be start or end")
 		return
 	}
 	links := s.linkSession(req.PID, req.SessionID, req.ToolName)
@@ -730,12 +805,33 @@ func (s *Server) handleSessionLink(w http.ResponseWriter, r *http.Request) {
 	for _, l := range links {
 		linked = append(linked, l.ProcessSession)
 	}
-	writeJSON(w, map[string]interface{}{
+	resp := map[string]interface{}{
 		"status":     "linked",
 		"session_id": req.SessionID,
 		"pid":        req.PID,
 		"linked":     linked,
-	})
+	}
+	if req.hasInfo() {
+		updater, ok := s.watcherHealth.(SessionInfoUpdater)
+		if !ok || updater == nil {
+			writeError(w, http.StatusServiceUnavailable, "session info not supported")
+			return
+		}
+		sess, err := updater.UpdateSessionInfo(SessionInfo{
+			SessionID:        req.SessionID,
+			ToolName:         req.ToolName,
+			WorkingDirectory: req.WorkingDirectory,
+			Title:            req.Title,
+			Lifecycle:        req.Lifecycle,
+			Context:          req.Context,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		resp["session"] = sess.ToJSON()
+	}
+	writeJSON(w, resp)
 }
 
 func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
@@ -816,6 +912,7 @@ func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
 	if req.ToolName != "" {
 		event.Metadata["tool_name"] = req.ToolName
 	}
+	event.ApplyContext(req.Context, true)
 	event.SetTimestamp(time.Now())
 
 	s.onRecord(event)
@@ -834,6 +931,7 @@ type CheckpointRequest struct {
 	ToolName  string            `json:"tool_name,omitempty"`
 	PID       int               `json:"pid,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
+	schema.Context
 }
 
 func (s *Server) handleCheckpoint(w http.ResponseWriter, r *http.Request) {
@@ -882,6 +980,7 @@ func (s *Server) handleCheckpoint(w http.ResponseWriter, r *http.Request) {
 		AttributionConfidence: 1.0,
 		Metadata:              metadata,
 	}
+	event.ApplyContext(req.Context, true)
 	event.SetTimestamp(time.Now())
 
 	s.onRecord(event)
@@ -977,10 +1076,12 @@ func (s *Server) handleGitEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "index event: "+err.Error())
 		return
 	}
+	event.Cursor, _ = s.idx.CursorFor(index.FeedEvent, event.EventID)
 
 	s.Broadcast(&EventMessage{
 		Type:      "git_event",
 		Timestamp: event.TimestampNano,
+		Cursor:    event.Cursor,
 		Data:      event.ToJSON(),
 	})
 
@@ -989,57 +1090,6 @@ func (s *Server) handleGitEvent(w http.ResponseWriter, r *http.Request) {
 		"event_id": event.EventID,
 	})
 }
-
-func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming not supported")
-		return
-	}
-
-	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Time{})
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	id := fmt.Sprintf("sub-%d", time.Now().UnixNano())
-	ch := make(chan *EventMessage, 64)
-
-	s.subscribersMu.Lock()
-	s.subscribers[id] = ch
-	s.subscribersMu.Unlock()
-
-	defer func() {
-		s.subscribersMu.Lock()
-		delete(s.subscribers, id)
-		s.subscribersMu.Unlock()
-		close(ch)
-	}()
-
-	fmt.Fprintf(w, "data: {\"type\":\"connected\",\"id\":\"%s\"}\n\n", id)
-	flusher.Flush()
-
-	ctx := r.Context()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case msg, ok := <-ch:
-			if !ok {
-				return
-			}
-			data, err := json.Marshal(msg)
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(w, "data: %s\n\n", data)
-			flusher.Flush()
-		}
-	}
-}
-
 
 var localOriginPattern = regexp.MustCompile(`^https?://(localhost|127\.0\.0\.1)(:\d+)?$`)
 

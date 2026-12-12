@@ -81,6 +81,8 @@ type Daemon struct {
 	binaryWatchDone chan struct{}
 	migrating       atomic.Bool
 	updating        atomic.Bool
+
+	activity activityTracker
 }
 
 // compactionStartupSettle is how long after startup the first compaction check waits,
@@ -272,9 +274,11 @@ func (d *Daemon) init() error {
 
 	d.registry.SetOnSessionStart(func(s *schema.Session) {
 		d.logger.Printf("session started: %s (%s, PID %d)", s.SessionID, s.ToolName, s.PID)
+		d.fillGitState(s)
 		if err := d.idx.UpsertSession(s); err != nil {
 			d.logger.Printf("warning: index session start failed: %v", err)
 		}
+		d.noteSessionStart(s)
 
 		metaEvent := &schema.Event{
 			EventID:   schema.NewEventID(),
@@ -288,6 +292,11 @@ func (d *Daemon) init() error {
 				"pid":        strconv.Itoa(s.PID),
 			},
 		}
+		for _, k := range []string{schema.SessionKeyGitBranch, schema.SessionKeyGitHead} {
+			if v := s.Meta(k); v != "" {
+				metaEvent.Metadata[k] = v
+			}
+		}
 		metaEvent.SetTimestamp(time.Now())
 		_ = d.logWriter.Append(metaEvent)
 	})
@@ -297,6 +306,7 @@ func (d *Daemon) init() error {
 		if err := d.idx.UpsertSession(s); err != nil {
 			d.logger.Printf("warning: index session end failed: %v", err)
 		}
+		d.noteSessionEnd(s)
 
 		metaEvent := &schema.Event{
 			EventID:   schema.NewEventID(),
@@ -382,17 +392,27 @@ func (d *Daemon) processEvent(event *schema.Event) {
 }
 
 func (d *Daemon) processEventLocked(event *schema.Event) {
+	diffBase := ""
 	if event.FilePath != "" && event.Op != schema.OpCheckpoint {
 		prev, err := d.idx.LatestEvent(event.FilePath)
 		if err == nil && prev != nil {
 			if d.isDuplicateEvent(event, prev) {
+				d.mergeDuplicate(event, prev)
 				return
 			}
 			if event.PreviousHash == "" && event.Op != schema.OpCreate {
 				event.PreviousHash = prev.ContentHash
 			}
+			if prev.Op != schema.OpDelete {
+				diffBase = prev.ContentHash
+			}
 		}
 	}
+	if event.PreviousHash != "" {
+		diffBase = event.PreviousHash
+	}
+
+	d.enrichEvent(event, diffBase)
 
 	if err := d.logWriter.Append(event); err != nil {
 		d.logger.Printf("error writing event for %s: %v", event.FilePath, err)
@@ -404,12 +424,16 @@ func (d *Daemon) processEventLocked(event *schema.Event) {
 	if err := d.idx.IndexEvent(event, segFile, segOffset); err != nil {
 		d.logger.Printf("warning: index event failed: %v", err)
 	}
+	if cursor, err := d.idx.CursorFor(index.FeedEvent, event.EventID); err == nil {
+		event.Cursor = cursor
+	}
 
 	if event.SessionID != "" {
 		s := d.registry.GetSession(event.SessionID)
 		if s == nil {
 			s, _ = d.idx.GetSession(event.SessionID)
 		}
+		isNew := s == nil
 		if s == nil {
 			toolName := "unknown"
 			if event.Metadata != nil {
@@ -423,29 +447,22 @@ func (d *Daemon) processEventLocked(event *schema.Event) {
 				Status:    schema.SessionActive,
 				StartedAt: event.Timestamp(),
 			}
+			d.fillGitState(s)
 			d.logger.Printf("auto-registered hook session: %s (%s)", event.SessionID, toolName)
 		}
+		applyEventToSession(s, event)
 		s.EventCount++
 		if !d.sessionHasFile(event.SessionID, event.FilePath) {
 			s.FilesChanged++
 		}
 		d.trackSessionFile(event.SessionID, event.FilePath)
 		_ = d.idx.UpsertSession(s)
+		if isNew {
+			d.noteSessionStart(s)
+		}
 	}
 
-	if d.apiServer != nil {
-		d.apiServer.Broadcast(&api.EventMessage{
-			Type:      "file_event",
-			Timestamp: event.TimestampNano,
-			Data: map[string]interface{}{
-				"event_id":   event.EventID,
-				"file_path":  event.FilePath,
-				"op":         event.Op.String(),
-				"session_id": event.SessionID,
-				"size":       event.ContentSize,
-			},
-		})
-	}
+	d.broadcastEvent("file_event", event, true)
 }
 
 // The watcher and a tool hook both report the same write: identical content, same
@@ -613,6 +630,9 @@ func (d *Daemon) cleanupStaleSessions() {
 		if err := d.idx.MarkSessionEnded(s.SessionID, now); err != nil {
 			d.logger.Printf("[SESSION-CLEANUP] error ending session %s: %v", s.SessionID, err)
 			continue
+		}
+		if ended, err := d.idx.GetSession(s.SessionID); err == nil {
+			d.noteSessionEnd(ended)
 		}
 		cleaned++
 		d.sessionFilesMu.Lock()

@@ -6,15 +6,20 @@ import (
 
 	"github.com/davidparkercodes/belay/internal/apiclient"
 	"github.com/davidparkercodes/belay/internal/config"
+	"github.com/davidparkercodes/belay/internal/schema"
 	"github.com/davidparkercodes/belay/internal/session"
 
 	"github.com/spf13/cobra"
 )
 
 type sessionLinkRequest struct {
-	SessionID string `json:"session_id"`
-	PID       int    `json:"pid"`
-	ToolName  string `json:"tool_name,omitempty"`
+	SessionID        string `json:"session_id"`
+	PID              int    `json:"pid"`
+	ToolName         string `json:"tool_name,omitempty"`
+	Title            string `json:"title,omitempty"`
+	Lifecycle        string `json:"lifecycle,omitempty"`
+	WorkingDirectory string `json:"working_directory,omitempty"`
+	schema.Context
 }
 
 type sessionLinkResponse struct {
@@ -38,13 +43,22 @@ tool, resolves to the tool's session id, so 'belay log --session', 'belay diff
 --session', 'belay restore --session' and 'belay project --session' all see them.
 
 Run it from a hook (the agent is then an ancestor of this process) and the PID
-is found automatically; otherwise pass --pid.`,
+is found automatically; otherwise pass --pid.
+
+Hooks can also announce what they know about the session: its model, effort
+level, first prompt (--title, kept from the first call and shortened), lineage
+(--parent-session) and lifecycle (--lifecycle start|end). With any of these the
+PID is optional.`,
 		Args: cobra.ExactArgs(1),
 		RunE: runSessionsLink,
 	}
 	cmd.Flags().Int("pid", 0, "Agent process id (default: nearest agent ancestor of this process)")
 	cmd.Flags().String("tool", "", "Tool name (e.g. claude-code)")
 	cmd.Flags().Bool("quiet", false, "Print nothing on success")
+	cmd.Flags().String("title", "", "Session title, usually the first prompt (kept from the first call)")
+	cmd.Flags().String("lifecycle", "", "Session lifecycle transition: start or end")
+	cmd.Flags().String("cwd", "", "Session working directory")
+	addContextFlags(cmd)
 	return cmd
 }
 
@@ -53,10 +67,16 @@ func runSessionsLink(cmd *cobra.Command, args []string) error {
 	toolName, _ := cmd.Flags().GetString("tool")
 	quiet, _ := cmd.Flags().GetBool("quiet")
 
+	title, _ := cmd.Flags().GetString("title")
+	lifecycle, _ := cmd.Flags().GetString("lifecycle")
+	cwd, _ := cmd.Flags().GetString("cwd")
+	ctx := readContextFlags(cmd)
+	hasInfo := title != "" || lifecycle != "" || !ctx.Empty()
+
 	if pid <= 0 {
 		pid = session.CallerAgentPID()
 	}
-	if pid <= 0 {
+	if pid <= 0 && !hasInfo {
 		return fmt.Errorf("no agent process found above this one; pass --pid")
 	}
 
@@ -69,12 +89,24 @@ func runSessionsLink(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	req := sessionLinkRequest{SessionID: args[0], PID: pid, ToolName: toolName}
+	req := sessionLinkRequest{
+		SessionID:        args[0],
+		PID:              pid,
+		ToolName:         toolName,
+		Title:            title,
+		Lifecycle:        lifecycle,
+		WorkingDirectory: cwd,
+		Context:          ctx,
+	}
 	var out sessionLinkResponse
 	if err := apiclient.New(cfg, 2*time.Second).PostJSON("/api/sessions/link", &req, &out); err != nil {
 		return err
 	}
 	if quiet {
+		return nil
+	}
+	if pid <= 0 {
+		fmt.Printf("Session %s updated\n", out.SessionID)
 		return nil
 	}
 	if len(out.Linked) == 0 {

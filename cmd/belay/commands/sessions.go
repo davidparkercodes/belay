@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/davidparkercodes/belay/internal/config"
 	"github.com/davidparkercodes/belay/internal/index"
+	"github.com/davidparkercodes/belay/internal/schema"
 
 	"github.com/spf13/cobra"
 )
@@ -104,8 +106,8 @@ func runSessionsList(cmd *cobra.Command, args []string) error {
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "SESSION ID\tTOOL\tSTATUS\tDURATION\tFILES\tEVENTS\tLABEL")
-	fmt.Fprintln(w, "----------\t----\t------\t--------\t-----\t------\t-----")
+	fmt.Fprintln(w, "SESSION ID\tTOOL\tSTATUS\tDURATION\tFILES\tEVENTS\tNAME")
+	fmt.Fprintln(w, "----------\t----\t------\t--------\t-----\t------\t----")
 
 	for _, s := range sessions {
 		status := s.Status.String()
@@ -116,10 +118,7 @@ func runSessionsList(cmd *cobra.Command, args []string) error {
 			status = "\033[31m" + status + "\033[0m"
 		}
 
-		label := s.Label
-		if label == "" {
-			label = "-"
-		}
+		label := sessionName(s)
 
 		sid := displaySessionID(s.SessionID, shortIDs)
 
@@ -191,6 +190,22 @@ func newSessionsShowCmd() *cobra.Command {
 				fmt.Printf("  Ended:    %s\n", session.EndedAt.Format("2006-01-02 15:04:05"))
 			}
 			fmt.Printf("  Duration: %s\n", session.Duration().Round(1e9).String())
+			if name := sessionName(session); name != "-" {
+				fmt.Printf("  Name:     %s\n", name)
+			}
+			if m := session.Meta(schema.SessionKeyModel); m != "" {
+				fmt.Printf("  Model:    %s", m)
+				if e := session.Meta(schema.SessionKeyEffort); e != "" {
+					fmt.Printf(" (effort %s)", e)
+				}
+				fmt.Println()
+			}
+			if b := session.Meta(schema.SessionKeyGitBranch); b != "" || session.Meta(schema.SessionKeyGitHead) != "" {
+				fmt.Printf("  Git:      %s %s\n", b, shortHead(session.Meta(schema.SessionKeyGitHead)))
+			}
+			if p := session.Meta(schema.SessionKeyParentSessionID); p != "" {
+				fmt.Printf("  Parent:   %s\n", p)
+			}
 			if session.Label != "" {
 				fmt.Printf("  Label:    %s\n", session.Label)
 			}
@@ -204,6 +219,15 @@ func newSessionsShowCmd() *cobra.Command {
 					fmt.Printf("  [%s] %s %s", ts, e.Op.String(), e.FilePath)
 					if e.ContentSize > 0 {
 						fmt.Printf(" (%s)", humanBytes(e.ContentSize))
+					}
+					if e.HasDiffStats {
+						fmt.Printf(" +%d -%d", e.LinesAdded, e.LinesRemoved)
+					}
+					if e.EditTool != "" {
+						fmt.Printf(" via %s", e.EditTool)
+					}
+					if e.AgentID != "" {
+						fmt.Printf(" [subagent %s]", e.AgentID)
 					}
 					fmt.Println()
 				}
@@ -268,16 +292,13 @@ func runSessionsActive(cmd *cobra.Command, args []string) error {
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "SESSION ID\tTOOL\tSTATUS\tDURATION\tFILES\tEVENTS\tLABEL")
-	fmt.Fprintln(w, "----------\t----\t------\t--------\t-----\t------\t-----")
+	fmt.Fprintln(w, "SESSION ID\tTOOL\tSTATUS\tDURATION\tFILES\tEVENTS\tNAME")
+	fmt.Fprintln(w, "----------\t----\t------\t--------\t-----\t------\t----")
 
 	for _, s := range sessions {
 		status := "\033[32m" + s.Status.String() + "\033[0m"
 
-		label := s.Label
-		if label == "" {
-			label = "-"
-		}
+		label := sessionName(s)
 
 		sid := displaySessionID(s.SessionID, shortIDs)
 
@@ -329,4 +350,21 @@ func displaySessionID(id string, short bool) string {
 		return id
 	}
 	return id[:16] + "..."
+}
+
+// sessionName is the readable name for a session table: label, or model, effort
+// and title, or "-" when none are known.
+func sessionName(s *schema.Session) string {
+	name := s.DisplayName()
+	if name == s.SessionID {
+		return "-"
+	}
+	return strings.TrimSuffix(name, ", "+s.SessionID)
+}
+
+func shortHead(head string) string {
+	if len(head) > 12 {
+		return head[:12]
+	}
+	return head
 }

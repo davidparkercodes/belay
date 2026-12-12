@@ -108,22 +108,23 @@ Add the hook to your Claude Code settings (`~/.claude/settings.json`):
 ```json
 {
   "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Write|Edit|NotebookEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/path/to/belay/hooks/belay-hook.sh"
-          }
-        ]
-      }
-    ]
+    "PostToolUse":      [ { "hooks": [ { "type": "command", "command": "/path/to/belay/hooks/belay-hook.sh", "async": true } ] } ],
+    "SessionStart":     [ { "hooks": [ { "type": "command", "command": "/path/to/belay/hooks/belay-hook.sh", "async": true } ] } ],
+    "SessionEnd":       [ { "hooks": [ { "type": "command", "command": "/path/to/belay/hooks/belay-hook.sh", "async": true } ] } ],
+    "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "/path/to/belay/hooks/belay-hook.sh", "async": true } ] } ]
   }
 }
 ```
 
-The hook reads tool use JSON from stdin, extracts the file path and session ID, and calls `belay record` in the background. Non-blocking, will not slow down your AI tool. Without hooks, Belay still captures all changes via filesystem watching and uses process-tree heuristics to attribute sessions.
+The hook reads the hook JSON from stdin and calls `belay` in the background, so it never slows the agent down. What each event gives Belay:
+
+- **PostToolUse** on `Write`, `Edit` or `NotebookEdit` records the file with exact attribution: the session, the model and effort level that made the change, the subagent id when a subagent made it, and the editing tool. Other tool uses keep the session's model and effort current.
+- **SessionStart** and **SessionEnd** mark the session's lifecycle, which the stream reports as `session_start` and `session_end`.
+- **UserPromptSubmit** names the session after its first prompt, shortened, so `belay sessions` and the API read like `Opus, high, Fix the login redirect` instead of a UUID.
+
+Without hooks, Belay still captures all changes via filesystem watching and uses process-tree heuristics to attribute sessions.
+
+Every file event also carries `lines_added` and `lines_removed` (with `has_diff_stats` true when they were counted; binary and very large files are skipped), and every session records the git branch and `HEAD` commit it started on.
 
 Writes the agent makes through a shell (`cat > file`, `sed -i`, build scripts) never pass through an editing tool, so no `record` call carries their session id; the watcher attributes them to the agent *process* instead (a session named like `claude-pid-1234`). Every `record` and `checkpoint` call now also tells the daemon which agent process it came from, and the daemon links that process session to the tool's session id. From then on the watcher attributes that process's writes to the tool session id directly, and `belay log --session`, `belay diff --session`, `belay restore --session` and `belay project --session` also include the events recorded under the process id before the link was made. To get the link as early as possible, run the same hook on `SessionStart` too (it only links there, it records nothing):
 
@@ -137,7 +138,11 @@ Writes the agent makes through a shell (`cat > file`, `sed -i`, build scripts) n
 }
 ```
 
-Any tool can do the same with `belay sessions link <session-id>` (the agent PID is found by walking up from the calling process, or pass `--pid`) or `POST /api/sessions/link`.
+Any tool can do the same with `belay sessions link <session-id>` (the agent PID is found by walking up from the calling process, or pass `--pid`) or `POST /api/sessions/link`. Hooks that run detached should pass `--pid`, since a background process outlives the hook and can no longer find the agent among its parents; the Claude Code hook passes Claude Code's `CLAUDE_PID`.
+
+#### Subagents
+
+Claude Code runs a subagent's tools under the parent's session id and adds an `agent_id`. Belay keeps those events in the parent session and sets `agent_id`, `agent_type` and `parent_session_id` on each, so `GET /api/sessions/:id` lists the session's `subagents` (id, type, model, event count) next to its own events. Tools whose subagents get their own session id pass `--parent-session <id>`, and the child session lists the parent in `parent_session_id` while the parent lists it under `child_sessions`.
 
 #### Pre-bash safety net (catches what `/rewind` misses)
 
@@ -163,7 +168,7 @@ Add this hook alongside the PostToolUse one above:
 }
 ```
 
-The hook never blocks Claude Code: it runs the checkpoint in the background with a 2-second watchdog and exits 0 even on failure. If a destructive command takes out a file, roll back with:
+The hook never blocks Claude Code: it runs the checkpoint in the background with a 2-second watchdog and exits 0 even on failure. The checkpoint also tells the daemon a shell command is running, so files the command writes are tagged `edit_tool: "Bash"` with the model, effort and subagent that ran it. If a destructive command takes out a file, roll back with:
 
 ```bash
 belay checkpoints                              # find the checkpoint label or id
@@ -182,9 +187,13 @@ Belay does not need an integration to protect your work. The watcher captures ev
 
 | Agent hook | Command |
 |------------|---------|
-| After the agent writes a file | `belay record <path> --session <id> --tool <name>` |
-| Before the agent runs a shell command | `belay checkpoint --label "pre-bash: <command>" --session <id> --tool <name> --quiet` |
-| When a session starts | `belay sessions link <session-id> --pid <agent-pid>` (the PID is found automatically under Claude Code) |
+| After the agent writes a file | `belay record <path> --session <id> --tool <name> --edit-tool <Edit\|Write> --model <id> --effort <level>` |
+| Before the agent runs a shell command | `belay checkpoint --label "pre-bash: <command>" --session <id> --tool <name> --edit-tool Bash --model <id> --quiet` |
+| When a session starts | `belay sessions link <session-id> --pid <agent-pid> --lifecycle start` |
+| When the user sends the first prompt | `belay sessions link <session-id> --title "<prompt>"` (only the first title is kept) |
+| When a session ends | `belay sessions link <session-id> --lifecycle end` |
+
+`record`, `checkpoint` and `sessions link` all take the same context flags: `--model`, `--effort`, `--agent-id`, `--agent-type`, `--parent-session` and `--edit-tool`. All of them are optional.
 
 `belay ai-instructions` prints a short block to paste into the agent's instructions file so the agent itself knows to reach for `belay log`, `belay diff` and `belay restore`.
 
@@ -277,19 +286,32 @@ Requests may send `X-Belay-Project: <absolute project root>`. A daemon that serv
 |--------|------|-------------|
 | GET | `/api/health` | Health check |
 | GET | `/api/stats` | Aggregate statistics |
-| GET | `/api/events` | Query events (since, until, file, session, limit) |
+| GET | `/api/events` | Query events (since, until, file, session, limit). `since=<cursor>` returns events after that cursor in feed order plus `next_cursor` |
 | GET | `/api/sessions` | List sessions |
-| GET | `/api/sessions/:id` | Session details and events |
+| GET | `/api/sessions/:id` | Session details, its `subagents` and `child_sessions` |
 | GET | `/api/files/history` | File change history |
 | GET | `/api/files/content` | Get file content by hash |
 | GET | `/api/conflicts` | Detect conflicts |
 | POST | `/api/record` | Push file event from hook |
 | POST | `/api/checkpoint` | Record a labeled checkpoint marker |
 | GET | `/api/checkpoints` | List recorded checkpoints |
-| POST | `/api/sessions/link` | Link an agent process (`pid`) to its tool `session_id` |
+| POST | `/api/sessions/link` | Link an agent process (`pid`) to its tool `session_id`; also takes `title`, `lifecycle` (`start`/`end`) and the context fields |
 | POST | `/api/project` | Queue a projection job (`session_id`, `working_tree`, `remote`, `ref`) on the daemon |
 | GET | `/api/project/status` | Projector queue, running job and recent results |
-| GET | `/api/stream` | SSE real-time event stream |
+| GET | `/api/stream` | SSE stream of `file_event`, `git_event`, `event_updated`, `session_start` and `session_end`. Resume with `since=<cursor>` or `Last-Event-ID` |
+
+### Events and sessions
+
+Events carry, besides the path, operation and content ids: `model`, `effort`, `agent_id`, `agent_type`, `parent_session_id`, `edit_tool` (for example `Edit`, `Write` or `Bash`), `lines_added`, `lines_removed`, `has_diff_stats` and `cursor`. Each field is omitted when unknown. Sessions add `model` and `effort` (the main agent's latest), `title`, `display_name` (`model, effort, title`), `parent_session_id`, `git_branch` and `git_head`.
+
+### Cursors and the stream
+
+Every indexed event and every session start and end gets a cursor, a number that only grows. Stream messages that carry one are sent with an SSE `id:` line. To read without gaps or repeats:
+
+1. Page history with `GET /api/events?since=0`, then `?since=<next_cursor>` until a page comes back empty.
+2. Open `GET /api/stream?since=<last cursor>`. The daemon replays everything after it (events and session starts and ends), then switches to live messages and never sends a cursor twice. Browsers' `EventSource` resends `Last-Event-ID` on reconnect, which works the same way.
+
+A plain `GET /api/stream` starts live with no replay. When the hook confirms a write the watcher already recorded, the stored event gains the hook's context and the stream sends `event_updated` without a cursor, so resuming consumers do not count it twice. Cursors are local to one index: `belay rebuild-index` numbers events again.
 
 ## Configuration
 

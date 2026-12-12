@@ -166,6 +166,67 @@ type Event struct {
 	Metadata map[string]string `json:"metadata,omitempty"`
 
 	IsConflict bool `json:"is_conflict,omitempty"`
+
+	Model string `json:"model,omitempty"`
+
+	Effort string `json:"effort,omitempty"`
+
+	AgentID string `json:"agent_id,omitempty"`
+
+	AgentType string `json:"agent_type,omitempty"`
+
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+
+	EditTool string `json:"edit_tool,omitempty"`
+
+	LinesAdded int `json:"lines_added,omitempty"`
+
+	LinesRemoved int `json:"lines_removed,omitempty"`
+
+	HasDiffStats bool `json:"has_diff_stats,omitempty"`
+
+	// Cursor is the index's monotonic feed position; it is assigned at index time and never written to segments.
+	Cursor int64 `json:"cursor,omitempty"`
+}
+
+// Context is the agent context attached to an event or announced for a session.
+type Context struct {
+	Model           string `json:"model,omitempty"`
+	Effort          string `json:"effort,omitempty"`
+	AgentID         string `json:"agent_id,omitempty"`
+	AgentType       string `json:"agent_type,omitempty"`
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	EditTool        string `json:"edit_tool,omitempty"`
+}
+
+// Empty reports whether no context field is set.
+func (c Context) Empty() bool {
+	return c == Context{}
+}
+
+// EventContext returns the agent context recorded on the event.
+func (e *Event) EventContext() Context {
+	return Context{Model: e.Model, Effort: e.Effort, AgentID: e.AgentID, AgentType: e.AgentType, ParentSessionID: e.ParentSessionID, EditTool: e.EditTool}
+}
+
+// ApplyContext sets every non-empty field of c on the event. When overwrite is
+// false, fields the event already has are kept.
+func (e *Event) ApplyContext(c Context, overwrite bool) bool {
+	changed := false
+	set := func(dst *string, v string) {
+		if v == "" || *dst == v || (!overwrite && *dst != "") {
+			return
+		}
+		*dst = v
+		changed = true
+	}
+	set(&e.Model, c.Model)
+	set(&e.Effort, c.Effort)
+	set(&e.AgentID, c.AgentID)
+	set(&e.AgentType, c.AgentType)
+	set(&e.ParentSessionID, c.ParentSessionID)
+	set(&e.EditTool, c.EditTool)
+	return changed
 }
 
 // Timestamp returns the event's timestamp as a time.Time.
@@ -194,6 +255,16 @@ type EventJSON struct {
 	AttributionConfidence float32           `json:"attribution_confidence"`
 	Metadata              map[string]string `json:"metadata,omitempty"`
 	IsConflict            bool              `json:"is_conflict,omitempty"`
+	Model                 string            `json:"model,omitempty"`
+	Effort                string            `json:"effort,omitempty"`
+	AgentID               string            `json:"agent_id,omitempty"`
+	AgentType             string            `json:"agent_type,omitempty"`
+	ParentSessionID       string            `json:"parent_session_id,omitempty"`
+	EditTool              string            `json:"edit_tool,omitempty"`
+	LinesAdded            int               `json:"lines_added,omitempty"`
+	LinesRemoved          int               `json:"lines_removed,omitempty"`
+	HasDiffStats          bool              `json:"has_diff_stats,omitempty"`
+	Cursor                int64             `json:"cursor,omitempty"`
 }
 
 // ToJSON converts the Event to its JSON-friendly representation.
@@ -213,12 +284,24 @@ func (e *Event) ToJSON() EventJSON {
 		AttributionConfidence: e.AttributionConfidence,
 		Metadata:              e.Metadata,
 		IsConflict:            e.IsConflict,
+		Model:                 e.Model,
+		Effort:                e.Effort,
+		AgentID:               e.AgentID,
+		AgentType:             e.AgentType,
+		ParentSessionID:       e.ParentSessionID,
+		EditTool:              e.EditTool,
+		LinesAdded:            e.LinesAdded,
+		LinesRemoved:          e.LinesRemoved,
+		HasDiffStats:          e.HasDiffStats,
+		Cursor:                e.Cursor,
 	}
 }
 
 // MarshalBinary encodes the Event into a length-prefixed, checksummed binary frame.
 func (e *Event) MarshalBinary() ([]byte, error) {
-	inner, err := json.Marshal(e)
+	stored := *e
+	stored.Cursor = 0
+	inner, err := json.Marshal(&stored)
 	if err != nil {
 		return nil, fmt.Errorf("marshal event: %w", err)
 	}

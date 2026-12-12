@@ -897,3 +897,39 @@ func TestIsConflictFlag(t *testing.T) {
 		t.Error("expected IsConflict = true")
 	}
 }
+
+func TestFeed_CursorQueriesAndBackfill(t *testing.T) {
+	idx := openTestIndex(t)
+	base := time.Now().UnixNano()
+	var ids []string
+	for i := 0; i < 5; i++ {
+		ev := &schema.Event{EventID: schema.NewEventID(), Version: schema.SchemaVersion, FilePath: "f.go", Op: schema.OpModify, TimestampNano: base + int64(i)}
+		ev.Model = "m"
+		if err := idx.IndexEvent(ev, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, ev.EventID)
+	}
+	if err := idx.IndexEvent(&schema.Event{EventID: ids[1], Version: schema.SchemaVersion, FilePath: "f.go", Op: schema.OpModify, TimestampNano: base + 1, EditTool: "Edit"}, "", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := idx.QueryEvents(&Query{ByCursor: true, AfterCursor: 0, Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0].EventID != ids[0] || got[1].EventID != ids[1] || got[1].EditTool != "Edit" {
+		t.Fatalf("cursor page 1 wrong: %+v", got)
+	}
+	rest, err := idx.QueryEvents(&Query{ByCursor: true, AfterCursor: got[2].Cursor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rest) != 2 || rest[0].EventID != ids[3] {
+		t.Fatalf("re-indexing must not re-emit an event; page 2: %+v", rest)
+	}
+	latest, _ := idx.LatestCursor()
+	if latest != rest[1].Cursor {
+		t.Fatalf("latest cursor %d, want %d", latest, rest[1].Cursor)
+	}
+}

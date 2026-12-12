@@ -1276,9 +1276,10 @@ func TestBroadcast_DropsWhenFull(t *testing.T) {
 	f := newTestFixture(t)
 
 	// Manually add a subscriber with a tiny buffer
-	ch := make(chan *EventMessage, 1)
+	sub := &subscriber{ch: make(chan *EventMessage, 1)}
+	ch := sub.ch
 	f.server.subscribersMu.Lock()
-	f.server.subscribers["test-sub"] = ch
+	f.server.subscribers["test-sub"] = sub
 	f.server.subscribersMu.Unlock()
 
 	// Fill the buffer

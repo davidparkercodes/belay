@@ -296,7 +296,25 @@ func TrackSession(sessions map[string]*schema.Session, sessionFiles map[string]m
 					s.PID = pid
 				}
 			}
+			if prev, ok := sessions[sid]; ok && prev.Metadata != nil {
+				s.Metadata = prev.Metadata
+			}
+			copySessionMeta(s, event.Metadata)
 			sessions[sid] = s
+			return
+
+		case SessionInfoEventType:
+			s, ok := sessions[sid]
+			if !ok {
+				s = &schema.Session{
+					SessionID: sid,
+					ToolName:  "unknown",
+					Status:    schema.SessionEnded,
+					StartedAt: event.Timestamp(),
+				}
+				sessions[sid] = s
+			}
+			copySessionMeta(s, event.Metadata)
 			return
 
 		case "session_end":
@@ -311,6 +329,10 @@ func TrackSession(sessions map[string]*schema.Session, sessionFiles map[string]m
 			}
 			return
 		}
+	}
+
+	if event.Metadata[revisionKey] != "" {
+		return
 	}
 
 	// Regular event with a session_id -- count it
@@ -362,4 +384,29 @@ func listSegmentFiles(eventsDir string) ([]string, error) {
 		}
 	}
 	return segments, nil
+}
+
+// SessionInfoEventType marks a session meta-event carrying session metadata
+// (title, model, effort, parent, git state) for index rebuilds.
+const SessionInfoEventType = "session_info"
+
+const revisionKey = "revision"
+
+var sessionMetaKeys = []string{
+	schema.SessionKeyModel, schema.SessionKeyEffort, schema.SessionKeyTitle,
+	schema.SessionKeyParentSessionID, schema.SessionKeyAgentID, schema.SessionKeyAgentType,
+	schema.SessionKeyGitBranch, schema.SessionKeyGitHead,
+}
+
+func copySessionMeta(s *schema.Session, meta map[string]string) {
+	for _, k := range sessionMetaKeys {
+		v := meta[k]
+		if v == "" {
+			continue
+		}
+		if s.Metadata == nil {
+			s.Metadata = make(map[string]string)
+		}
+		s.Metadata[k] = v
+	}
 }

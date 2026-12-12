@@ -29,6 +29,9 @@ type Query struct {
 	Limit        int
 	Offset       int
 	OrderDesc    bool
+
+	ByCursor    bool
+	AfterCursor int64
 }
 
 const createSchema = `
@@ -74,6 +77,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at);
 
+CREATE TABLE IF NOT EXISTS feed (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    ts INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(kind, ref)
+);
+
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
@@ -108,7 +119,16 @@ func Open(dbPath string) (*Index, error) {
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
 
-	return &Index{db: db}, nil
+	idx := &Index{db: db}
+	if err := idx.migrateEventColumns(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := idx.backfillFeed(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return idx, nil
 }
 
 // Checkpoint forces a WAL checkpoint, flushing pending writes to the main database file.
@@ -138,22 +158,18 @@ func (idx *Index) IndexEvent(event *schema.Event, segmentFile string, segmentOff
 		}
 	}
 
-	_, err := idx.db.Exec(`
-		INSERT OR REPLACE INTO events (
-			event_id, timestamp_nano, file_path, operation,
-			content_hash, previous_hash, content_size, old_path,
-			session_id, attribution_method, attribution_confidence,
-			is_conflict, segment_file, segment_offset, metadata
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		event.EventID, event.TimestampNano, event.FilePath, event.Op.String(),
-		event.ContentHash, event.PreviousHash, event.ContentSize, event.OldPath,
-		event.SessionID, int(event.Attribution), event.AttributionConfidence,
-		boolToInt(event.IsConflict), segmentFile, segmentOffset, metadataJSON,
-	)
+	tx, err := idx.db.Begin()
 	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(eventInsertSQL, eventArgs(event, segmentFile, segmentOffset, metadataJSON)...); err != nil {
 		return fmt.Errorf("index event %s: %w", event.EventID, err)
 	}
-	return nil
+	if _, err := tx.Exec(feedInsertSQL, FeedEvent, event.EventID, event.TimestampNano); err != nil {
+		return fmt.Errorf("feed event %s: %w", event.EventID, err)
+	}
+	return tx.Commit()
 }
 
 // IndexEventBatch inserts multiple events in a single transaction for better performance.
@@ -168,17 +184,16 @@ func (idx *Index) IndexEventBatch(events []struct {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.Prepare(`
-		INSERT OR REPLACE INTO events (
-			event_id, timestamp_nano, file_path, operation,
-			content_hash, previous_hash, content_size, old_path,
-			session_id, attribution_method, attribution_confidence,
-			is_conflict, segment_file, segment_offset, metadata
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(eventInsertSQL)
 	if err != nil {
 		return fmt.Errorf("prepare statement: %w", err)
 	}
 	defer stmt.Close()
+	feedStmt, err := tx.Prepare(feedInsertSQL)
+	if err != nil {
+		return fmt.Errorf("prepare feed statement: %w", err)
+	}
+	defer feedStmt.Close()
 
 	for _, e := range events {
 		metadataJSON := "{}"
@@ -189,14 +204,11 @@ func (idx *Index) IndexEventBatch(events []struct {
 			}
 		}
 
-		_, err := stmt.Exec(
-			e.Event.EventID, e.Event.TimestampNano, e.Event.FilePath, e.Event.Op.String(),
-			e.Event.ContentHash, e.Event.PreviousHash, e.Event.ContentSize, e.Event.OldPath,
-			e.Event.SessionID, int(e.Event.Attribution), e.Event.AttributionConfidence,
-			boolToInt(e.Event.IsConflict), e.SegmentFile, e.SegmentOffset, metadataJSON,
-		)
-		if err != nil {
+		if _, err := stmt.Exec(eventArgs(e.Event, e.SegmentFile, e.SegmentOffset, metadataJSON)...); err != nil {
 			return fmt.Errorf("index event %s: %w", e.Event.EventID, err)
+		}
+		if _, err := feedStmt.Exec(FeedEvent, e.Event.EventID, e.Event.TimestampNano); err != nil {
+			return fmt.Errorf("feed event %s: %w", e.Event.EventID, err)
 		}
 	}
 
@@ -218,14 +230,24 @@ func (idx *Index) QueryEvents(q *Query) ([]*schema.Event, error) {
 	}
 
 	query := fmt.Sprintf(`
-		SELECT event_id, timestamp_nano, file_path, operation,
-			content_hash, previous_hash, content_size, old_path,
-			session_id, attribution_method, attribution_confidence,
-			is_conflict, metadata
-		FROM events
+		SELECT `+eventColumns+`
+		`+eventFrom+`
 		%s
-		ORDER BY timestamp_nano %s`,
+		ORDER BY events.timestamp_nano %s`,
 		where, order)
+	if q.ByCursor {
+		if where == "" {
+			where = "WHERE feed.seq > ?"
+		} else {
+			where += " AND feed.seq > ?"
+		}
+		args = append(args, q.AfterCursor)
+		query = `
+		SELECT ` + eventColumns + `
+		FROM feed JOIN events ON feed.kind = 'event' AND feed.ref = events.event_id
+		` + where + `
+		ORDER BY feed.seq ASC`
+	}
 
 	if q.Limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", q.Limit)
@@ -246,11 +268,8 @@ func (idx *Index) QueryEvents(q *Query) ([]*schema.Event, error) {
 // GetEvent retrieves a single event by its ID.
 func (idx *Index) GetEvent(eventID string) (*schema.Event, error) {
 	row := idx.db.QueryRow(`
-		SELECT event_id, timestamp_nano, file_path, operation,
-			content_hash, previous_hash, content_size, old_path,
-			session_id, attribution_method, attribution_confidence,
-			is_conflict, metadata
-		FROM events WHERE event_id = ?`, eventID)
+		SELECT `+eventColumns+`
+		`+eventFrom+` WHERE events.event_id = ?`, eventID)
 
 	return scanEvent(row)
 }
@@ -283,13 +302,10 @@ func (idx *Index) FileHistory(filePath string, limit int) ([]*schema.Event, erro
 	}
 
 	rows, err := idx.db.Query(`
-		SELECT event_id, timestamp_nano, file_path, operation,
-			content_hash, previous_hash, content_size, old_path,
-			session_id, attribution_method, attribution_confidence,
-			is_conflict, metadata
-		FROM events
-		WHERE file_path = ?
-		ORDER BY timestamp_nano DESC
+		SELECT `+eventColumns+`
+		`+eventFrom+`
+		WHERE events.file_path = ?
+		ORDER BY events.timestamp_nano DESC
 		LIMIT ?`, filePath, limit)
 	if err != nil {
 		return nil, fmt.Errorf("file history: %w", err)
@@ -302,13 +318,10 @@ func (idx *Index) FileHistory(filePath string, limit int) ([]*schema.Event, erro
 // LatestEvent returns the most recent event for the given file path.
 func (idx *Index) LatestEvent(filePath string) (*schema.Event, error) {
 	row := idx.db.QueryRow(`
-		SELECT event_id, timestamp_nano, file_path, operation,
-			content_hash, previous_hash, content_size, old_path,
-			session_id, attribution_method, attribution_confidence,
-			is_conflict, metadata
-		FROM events
-		WHERE file_path = ?
-		ORDER BY timestamp_nano DESC
+		SELECT `+eventColumns+`
+		`+eventFrom+`
+		WHERE events.file_path = ?
+		ORDER BY events.timestamp_nano DESC
 		LIMIT 1`, filePath)
 
 	return scanEvent(row)
@@ -330,11 +343,22 @@ func (idx *Index) UpsertSession(session *schema.Session) error {
 	}
 
 	_, err := idx.db.Exec(`
-		INSERT OR REPLACE INTO sessions (
+		INSERT INTO sessions (
 			session_id, tool_name, pid, working_directory,
 			status, started_at, ended_at, label, metadata,
 			files_changed, event_count
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(session_id) DO UPDATE SET
+			tool_name = excluded.tool_name,
+			pid = excluded.pid,
+			working_directory = excluded.working_directory,
+			status = excluded.status,
+			started_at = excluded.started_at,
+			ended_at = excluded.ended_at,
+			label = excluded.label,
+			metadata = json_patch(COALESCE(NULLIF(sessions.metadata, ''), '{}'), COALESCE(NULLIF(excluded.metadata, ''), '{}')),
+			files_changed = excluded.files_changed,
+			event_count = excluded.event_count`,
 		session.SessionID, session.ToolName, session.PID, session.WorkingDirectory,
 		session.Status.String(), session.StartedAt.UnixNano(), endedAt,
 		session.Label, metadataJSON,
@@ -485,11 +509,11 @@ func buildWhereClause(q *Query) (string, []interface{}) {
 	var args []interface{}
 
 	if q.Since > 0 {
-		conditions = append(conditions, "timestamp_nano >= ?")
+		conditions = append(conditions, "events.timestamp_nano >= ?")
 		args = append(args, q.Since)
 	}
 	if q.Until > 0 {
-		conditions = append(conditions, "timestamp_nano <= ?")
+		conditions = append(conditions, "events.timestamp_nano <= ?")
 		args = append(args, q.Until)
 	}
 	if len(q.Sessions) > 0 {
@@ -564,12 +588,16 @@ func scanEvents(rows *sql.Rows) ([]*schema.Event, error) {
 		var attrMethod int
 		var isConflict int
 
+		var hasDiff int
 		err := rows.Scan(
 			&event.EventID, &event.TimestampNano, &event.FilePath, &opStr,
 			&event.ContentHash, &event.PreviousHash, &event.ContentSize, &event.OldPath,
 			&event.SessionID, &attrMethod, &event.AttributionConfidence,
 			&isConflict, &metadataJSON,
+			&event.Model, &event.Effort, &event.AgentID, &event.AgentType, &event.ParentSessionID,
+			&event.EditTool, &event.LinesAdded, &event.LinesRemoved, &hasDiff, &event.Cursor,
 		)
+		event.HasDiffStats = hasDiff != 0
 		if err != nil {
 			return nil, fmt.Errorf("scan event: %w", err)
 		}
@@ -598,12 +626,16 @@ func scanEvent(row scannable) (*schema.Event, error) {
 	var attrMethod int
 	var isConflict int
 
+	var hasDiff int
 	err := row.Scan(
 		&event.EventID, &event.TimestampNano, &event.FilePath, &opStr,
 		&event.ContentHash, &event.PreviousHash, &event.ContentSize, &event.OldPath,
 		&event.SessionID, &attrMethod, &event.AttributionConfidence,
 		&isConflict, &metadataJSON,
+		&event.Model, &event.Effort, &event.AgentID, &event.AgentType, &event.ParentSessionID,
+		&event.EditTool, &event.LinesAdded, &event.LinesRemoved, &hasDiff, &event.Cursor,
 	)
+	event.HasDiffStats = hasDiff != 0
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("event not found")
@@ -739,6 +771,9 @@ func (idx *Index) DeleteEventsBefore(cutoffNano int64) (int64, error) {
 	result, err := idx.db.Exec("DELETE FROM events WHERE timestamp_nano < ?", cutoffNano)
 	if err != nil {
 		return 0, fmt.Errorf("delete events before cutoff: %w", err)
+	}
+	if _, err := idx.db.Exec("DELETE FROM feed WHERE kind = ? AND ts < ? AND ref NOT IN (SELECT event_id FROM events)", FeedEvent, cutoffNano); err != nil {
+		return 0, fmt.Errorf("delete feed before cutoff: %w", err)
 	}
 	return result.RowsAffected()
 }

@@ -286,19 +286,33 @@ func (d *ClaudeDetector) Attribute(event *FileWriteEvent, activeSessions []*Dete
 
 
 func isClaudeProcess(psLine string) bool {
-	if strings.Contains(psLine, "belay") {
-		return false
-	}
 	_, _, cmd := splitPSFields(psLine)
-	if cmd == "" {
+	return isClaudeCommand(cmd)
+}
+
+// isClaudeCommand looks only at the executable and its script argument: agent
+// command lines can carry whole prompts, so a word anywhere else proves nothing.
+func isClaudeCommand(cmd string) bool {
+	fields := strings.Fields(cmd)
+	if len(fields) == 0 {
 		return false
 	}
-	cmdLower := strings.ToLower(cmd)
-	if strings.Contains(cmdLower, "@anthropic-ai/claude-code") || strings.Contains(cmdLower, "@anthropic/") {
-		return true
+	head := fields
+	if len(head) > 2 {
+		head = head[:2]
 	}
-	binary := extractBinary(cmd)
-	lower := strings.ToLower(binary)
+	for _, f := range head {
+		if strings.Contains(strings.ToLower(f), "belay") {
+			return false
+		}
+	}
+	for _, f := range head {
+		lower := strings.ToLower(f)
+		if strings.Contains(lower, "@anthropic-ai/claude-code") || strings.Contains(lower, "@anthropic/") {
+			return true
+		}
+	}
+	lower := strings.ToLower(extractBinary(cmd))
 	return lower == "claude" || lower == "claude-code"
 }
 
@@ -367,8 +381,7 @@ func findClaudeAncestor(pid int) int {
 			return 0
 		}
 
-		cmdLine := getProcessCommand(current)
-		if isClaudeProcess(cmdLine) {
+		if isClaudeCommand(getProcessCommand(current)) {
 			return current
 		}
 

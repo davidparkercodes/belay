@@ -108,7 +108,7 @@ func getProcessStartTime(pid int) time.Time {
 			val := strings.TrimPrefix(line, "CreationDate=")
 			// WMIC CreationDate format: 20060102150405.000000-420
 			if len(val) >= 14 {
-				t, err := time.Parse("20060102150405", val[:14])
+				t, err := time.ParseInLocation("20060102150405", val[:14], time.Local)
 				if err == nil {
 					return t
 				}

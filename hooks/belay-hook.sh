@@ -1,78 +1,95 @@
 #!/usr/bin/env bash
-# Belay PostToolUse Hook for Claude Code
+# Belay hook for Claude Code
 #
-# Called by Claude Code after every tool use. Reads JSON from stdin and
-# notifies the Belay daemon about file writes for hook-based attribution.
-#
-# Install: Add to ~/.claude/settings.json PostToolUse hooks array
+# Register it for PostToolUse, SessionStart, SessionEnd and UserPromptSubmit.
+# It reads the hook JSON from stdin and tells the Belay daemon what happened.
 #
 # Env:
 #   BELAY_BIN           - path to the belay binary (default: PATH, then common install dirs)
 #   BELAY_HOOK_DISABLE  - set to 1 to make this hook a no-op on this machine
 #
-# Stdin JSON fields used:
-#   tool_name       - Tool that was used (Write, Edit, NotebookEdit, Bash, etc.)
-#   tool_input      - Tool input params (file_path for Write/Edit)
-#   session_id      - Claude Code session identifier
-#   cwd             - Current working directory
-#
-# Write, Edit and NotebookEdit record the written file with exact attribution.
-# Every other hook event (SessionStart, a Bash tool use, ...) only links the
-# calling agent process to the session id, so writes the agent makes through a
-# shell are attributed to the same session as its editor writes.
+# PostToolUse on Write, Edit or NotebookEdit records the written file with exact
+# attribution: model, effort, subagent id and the editing tool travel with it.
+# SessionStart and SessionEnd mark the session's lifecycle, UserPromptSubmit
+# names the session after its first prompt, and every other hook event links the
+# calling agent process to the session id (so shell writes are attributed too)
+# and keeps the session's model and effort current.
 
-set -euo pipefail
+set -uo pipefail
 
-# Read JSON payload from stdin
+[ "${BELAY_HOOK_DISABLE:-}" = 1 ] && exit 0
+
 PAYLOAD=$(cat)
 
-# Extract fields with python3
-PARSED=$(python3 -c "
-import json, sys, os
+ARGS=()
+while IFS= read -r -d '' item; do
+  ARGS+=("$item")
+done < <(python3 -c '
+import json, os, sys
 
 try:
     p = json.loads(sys.argv[1])
 except Exception:
     sys.exit(0)
 
-tool = p.get('tool_name', '')
-sid = p.get('session_id', '')
-cwd = p.get('cwd', '')
-
-if tool not in ('Write', 'Edit', 'NotebookEdit'):
-    if sid:
-        print(f'LINK\n\n{sid}\n{cwd}')
+event = p.get("hook_event_name", "") or ""
+tool = p.get("tool_name", "") or ""
+sid = p.get("session_id", "") or ""
+cwd = p.get("cwd", "") or ""
+if not sid:
     sys.exit(0)
 
-# Get file path from tool_input
-ti = p.get('tool_input', {})
-fp = ti.get('file_path', ti.get('notebook_path', ''))
-if not fp:
+effort = p.get("effort")
+if isinstance(effort, dict):
+    effort = effort.get("level", "")
+ctx = []
+for flag, value in (
+    ("--model", p.get("model")),
+    ("--effort", effort),
+    ("--agent-id", p.get("agent_id")),
+    ("--agent-type", p.get("agent_type")),
+    ("--parent-session", sid if p.get("agent_id") else ""),
+):
+    if isinstance(value, str) and value:
+        ctx += [flag, value]
+
+def emit(mode, base, extra):
+    sys.stdout.write("\0".join([mode, cwd, str(len(base))] + base + extra) + "\0")
+
+if event == "PostToolUse" and tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+    ti = p.get("tool_input") or {}
+    fp = ti.get("file_path") or ti.get("notebook_path") or ""
+    if not fp:
+        sys.exit(0)
+    if not os.path.isabs(fp) and cwd:
+        fp = os.path.join(cwd, fp)
+    tr = p.get("tool_response")
+    op = "modify"
+    if tool == "Write" and isinstance(tr, dict) and tr.get("type") == "create":
+        op = "create"
+    emit("RECORD", [fp, "-o", op, "--tool", "claude-code", "--session", sid], ["--edit-tool", tool] + ctx)
     sys.exit(0)
 
-if not os.path.isabs(fp) and cwd:
-    fp = os.path.join(cwd, fp)
+extra = ["--cwd", cwd] if cwd else []
+if event == "SessionStart":
+    extra += ["--lifecycle", "start"]
+elif event == "SessionEnd":
+    extra += ["--lifecycle", "end"]
+elif event == "UserPromptSubmit":
+    prompt = " ".join(str(p.get("prompt", "") or "").split())[:400]
+    if prompt:
+        extra += ["--title", prompt]
+emit("LINK", ["sessions", "link", sid, "--tool", "claude-code", "--quiet"], extra + ctx)
+' "$PAYLOAD" 2>/dev/null)
 
-# Determine operation
-if tool == 'Write':
-    op = 'create' if not os.path.exists(ti.get('file_path', '')) else 'modify'
-else:
-    op = 'modify'
+[ "${#ARGS[@]}" -lt 4 ] && exit 0
 
-print(f'{fp}\n{op}\n{sid}\n{cwd}')
-" "$PAYLOAD" 2>/dev/null) || exit 0
+MODE="${ARGS[0]}"
+CWD="${ARGS[1]}"
+NBASE="${ARGS[2]}"
+BELAY_ARGS=("${ARGS[@]:3}")
+BASE_ARGS=("${ARGS[@]:3:$NBASE}")
 
-# Parse the output
-FILE_PATH=$(echo "$PARSED" | sed -n '1p')
-OP=$(echo "$PARSED" | sed -n '2p')
-SESSION_ID=$(echo "$PARSED" | sed -n '3p')
-CWD=$(echo "$PARSED" | sed -n '4p')
-
-[ -z "$FILE_PATH" ] && exit 0
-
-[ "${BELAY_HOOK_DISABLE:-}" = 1 ] && exit 0
-
-# Find belay binary
 BELAY_BIN="${BELAY_BIN:-}"
 if [ -z "$BELAY_BIN" ]; then
   BELAY_BIN=$(command -v belay 2>/dev/null || true)
@@ -94,19 +111,30 @@ fi
 
 [ -z "$BELAY_BIN" ] && exit 0
 
-if [ "$FILE_PATH" = "LINK" ]; then
+# The belay call below runs detached and outlives this script, so it cannot find
+# the agent by walking its own parents; resolve the agent process now.
+AGENT_PID="${CLAUDE_PID:-}"
+if [ -z "$AGENT_PID" ]; then
+  AGENT_PID=$(ps -o ppid= -p "$PPID" 2>/dev/null | tr -d ' ')
+fi
+case "$AGENT_PID" in
+  ''|*[!0-9]*|0|1) ;;
+  *)
+    BELAY_ARGS+=(--pid "$AGENT_PID")
+    BASE_ARGS+=(--pid "$AGENT_PID")
+    ;;
+esac
+
+# Fire and forget so the agent never waits on Belay. A belay older than these
+# hooks rejects the newer flags, so retry with the original ones.
+if [ "$MODE" = "LINK" ]; then
   (
     cd "${CWD:-.}" 2>/dev/null || exit 0
-    "$BELAY_BIN" sessions link "$SESSION_ID" --tool "claude-code" --quiet
+    "$BELAY_BIN" "${BELAY_ARGS[@]}" || "$BELAY_BIN" "${BASE_ARGS[@]}"
   ) &>/dev/null &
   exit 0
 fi
 
-# Fire and forget -- don't block Claude Code
-"$BELAY_BIN" record "$FILE_PATH" \
-  -o "$OP" \
-  --tool "claude-code" \
-  ${SESSION_ID:+--session "$SESSION_ID"} \
-  &>/dev/null &
+( "$BELAY_BIN" record "${BELAY_ARGS[@]}" || "$BELAY_BIN" record "${BASE_ARGS[@]}" ) &>/dev/null &
 
 exit 0

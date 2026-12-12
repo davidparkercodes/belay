@@ -43,6 +43,7 @@ needs the store key once the daemon has run in this project.`,
 	cmd.Flags().StringP("session", "s", "", "Session ID to attribute to")
 	cmd.Flags().String("tool", "", "Tool name (e.g. claude-code)")
 	cmd.Flags().Int("pid", 0, "Agent process id to link the session to (default: nearest agent ancestor of this process)")
+	addContextFlags(cmd)
 
 	return cmd
 }
@@ -53,6 +54,7 @@ type recordRequest struct {
 	SessionID string `json:"session_id,omitempty"`
 	ToolName  string `json:"tool_name,omitempty"`
 	PID       int    `json:"pid,omitempty"`
+	schema.Context
 }
 
 func runRecord(cmd *cobra.Command, args []string) error {
@@ -60,6 +62,7 @@ func runRecord(cmd *cobra.Command, args []string) error {
 	sessionID, _ := cmd.Flags().GetString("session")
 	toolName, _ := cmd.Flags().GetString("tool")
 	pid, _ := cmd.Flags().GetInt("pid")
+	ctx := readContextFlags(cmd)
 	if pid <= 0 && sessionID != "" {
 		pid = session.CallerAgentPID()
 	}
@@ -90,6 +93,7 @@ func runRecord(cmd *cobra.Command, args []string) error {
 		SessionID: sessionID,
 		ToolName:  toolName,
 		PID:       pid,
+		Context:   ctx,
 	}
 
 	client := apiclient.New(cfg, 2*time.Second)
@@ -103,7 +107,7 @@ func runRecord(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	if err := recordDirect(cfg, filePath, operation, sessionID, toolName); err != nil {
+	if err := recordDirect(cfg, filePath, operation, sessionID, toolName, ctx); err != nil {
 		return err
 	}
 
@@ -119,7 +123,7 @@ func runRecord(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func recordDirect(cfg *config.Config, filePath, operation, sessionID, toolName string) error {
+func recordDirect(cfg *config.Config, filePath, operation, sessionID, toolName string, ctx schema.Context) error {
 	op, err := schema.ParseOperation(operation)
 	if err != nil {
 		return err
@@ -144,6 +148,7 @@ func recordDirect(cfg *config.Config, filePath, operation, sessionID, toolName s
 	if toolName != "" {
 		event.Metadata["tool_name"] = toolName
 	}
+	event.ApplyContext(ctx, true)
 	event.SetTimestamp(time.Now())
 
 	entry := &spool.Entry{Event: event}

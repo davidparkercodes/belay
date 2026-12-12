@@ -65,6 +65,11 @@ Each event captures:
 - `session_id`: nullable AI session identifier
 - `attribution`: method used (pid, temporal, heuristic, manual, hook)
 - `attribution_confidence`: 0.0--1.0
+- `model`, `effort`, `agent_id`, `agent_type`, `parent_session_id`, `edit_tool`: agent context (`schema.Context`), all optional. Hooks pass them; the daemon (`internal/daemon/context.go`) gives unhooked writes the context of the session's last announced shell run (`edit_tool` Bash, set by the pre-bash checkpoint) and folds a hook's context into a watcher duplicate (re-appended with `metadata.revision` so rebuilds keep the last copy and count it once)
+- `lines_added`, `lines_removed`, `has_diff_stats`: counted by the daemon (`internal/diffstat`) against the file's last known content
+- `cursor`: the index feed position (`feed` table, `internal/index/feed.go`); never written to segments
+
+The `feed` table assigns one monotonic cursor per indexed event and per session start/end (`ref` is `<session>@<unix nano>`). `/api/events?since=<cursor>` and `/api/stream?since=<cursor>` (or `Last-Event-ID`) read it; stream messages carry `cursor` and an SSE `id:`. Session context lives in session metadata (`schema.SessionKey*`), merged on upsert, and is also appended to the log as `session_info` meta-events for rebuilds.
 
 `checkpoint` events have an empty `file_path` and a `label` in `metadata`. Snapshot reconstruction and `restore --all` skip them; `belay log` renders them with a CHECKPOINT marker. Resolve a checkpoint by event ID or by label (latest match wins) via `restore --to-checkpoint`.
 

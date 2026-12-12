@@ -96,9 +96,14 @@ func getProcessStartTime(pid int) time.Time {
 		return time.Now()
 	}
 
-	t, err := time.Parse("Mon Jan  2 15:04:05 2006", strings.TrimSpace(string(out)))
+	return parseLstart(string(out))
+}
+
+// parseLstart reads ps's lstart column, which is local wall-clock time.
+func parseLstart(out string) time.Time {
+	t, err := time.ParseInLocation("Mon Jan  2 15:04:05 2006", strings.TrimSpace(out), time.Local)
 	if err != nil {
-		t, err = time.Parse("Mon Jan 2 15:04:05 2006", strings.TrimSpace(string(out)))
+		t, err = time.ParseInLocation("Mon Jan 2 15:04:05 2006", strings.TrimSpace(out), time.Local)
 		if err != nil {
 			return time.Now()
 		}

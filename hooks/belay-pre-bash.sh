@@ -18,6 +18,9 @@
 #     }
 #   }
 #
+# The checkpoint also announces the shell run to the daemon (edit tool Bash, plus
+# the model, effort and subagent), so files the command writes are tagged with it.
+#
 # This hook never blocks Claude Code: total wall time is capped at 2 seconds
 # and any failure exits 0 silently.
 
@@ -47,15 +50,29 @@ if len(cmd_one_line) > 120:
 
 sid = p.get('session_id', '') or ''
 cwd = p.get('cwd', '') or ''
+effort = p.get('effort')
+if isinstance(effort, dict):
+    effort = effort.get('level', '')
+
+def clean(v):
+    return ' '.join(v.split()) if isinstance(v, str) else ''
 
 print(cmd_one_line)
 print(sid)
 print(cwd)
+print(clean(p.get('model')))
+print(clean(effort))
+print(clean(p.get('agent_id')))
+print(clean(p.get('agent_type')))
 " "$PAYLOAD" 2>/dev/null) || exit 0
 
 CMD_LABEL=$(echo "$PARSED" | sed -n '1p')
 SESSION_ID=$(echo "$PARSED" | sed -n '2p')
 CWD=$(echo "$PARSED" | sed -n '3p')
+MODEL=$(echo "$PARSED" | sed -n '4p')
+EFFORT=$(echo "$PARSED" | sed -n '5p')
+AGENT_ID=$(echo "$PARSED" | sed -n '6p')
+AGENT_TYPE=$(echo "$PARSED" | sed -n '7p')
 
 [ -z "$CMD_LABEL" ] && exit 0
 
@@ -94,6 +111,18 @@ LABEL="pre-bash: $CMD_LABEL"
 
 (
   cd "${CWD:-.}" 2>/dev/null || exit 0
+  "$BELAY_BIN" checkpoint \
+    --label "$LABEL" \
+    --reason "claude-code PreToolUse Bash" \
+    --tool "claude-code" \
+    --edit-tool "Bash" \
+    ${SESSION_ID:+--session "$SESSION_ID"} \
+    ${MODEL:+--model "$MODEL"} \
+    ${EFFORT:+--effort "$EFFORT"} \
+    ${AGENT_ID:+--agent-id "$AGENT_ID"} \
+    ${AGENT_TYPE:+--agent-type "$AGENT_TYPE"} \
+    ${AGENT_ID:+--parent-session "$SESSION_ID"} \
+    --quiet ||
   "$BELAY_BIN" checkpoint \
     --label "$LABEL" \
     --reason "claude-code PreToolUse Bash" \

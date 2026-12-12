@@ -36,6 +36,7 @@ moment-in-time you can name later.`,
 	cmd.Flags().StringP("session", "s", "", "Session ID to attribute this checkpoint to")
 	cmd.Flags().String("tool", "", "Tool name that triggered this checkpoint (e.g. claude-code)")
 	cmd.Flags().Bool("quiet", false, "Print only the event ID")
+	addContextFlags(cmd)
 
 	return cmd
 }
@@ -47,6 +48,7 @@ type checkpointRequest struct {
 	ToolName  string            `json:"tool_name,omitempty"`
 	PID       int               `json:"pid,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
+	schema.Context
 }
 
 type checkpointResponse struct {
@@ -78,6 +80,7 @@ func runCheckpoint(cmd *cobra.Command, args []string) error {
 		Reason:    strings.TrimSpace(reason),
 		SessionID: sessionID,
 		ToolName:  toolName,
+		Context:   readContextFlags(cmd),
 	}
 	if sessionID != "" {
 		req.PID = session.CallerAgentPID()
@@ -154,6 +157,7 @@ func spoolCheckpoint(cfg *config.Config, req *checkpointRequest) (checkpointResp
 		AttributionConfidence: 1.0,
 		Metadata:              metadata,
 	}
+	event.ApplyContext(req.Context, true)
 	event.SetTimestamp(time.Now())
 	if err := spool.Write(cfg.SpoolDir(), event); err != nil {
 		return checkpointResponse{}, fmt.Errorf("queue checkpoint: %w", err)
