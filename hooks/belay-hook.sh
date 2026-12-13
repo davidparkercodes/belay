@@ -25,7 +25,7 @@ ARGS=()
 while IFS= read -r -d '' item; do
   ARGS+=("$item")
 done < <(python3 -c '
-import json, os, sys
+import json, os, re, sys
 
 try:
     p = json.loads(sys.argv[1])
@@ -76,7 +76,9 @@ if event == "SessionStart":
 elif event == "SessionEnd":
     extra += ["--lifecycle", "end"]
 elif event == "UserPromptSubmit":
-    prompt = " ".join(str(p.get("prompt", "") or "").split())[:400]
+    prompt = str(p.get("prompt", "") or "")
+    prompt = re.sub(r"<(task-notification|system-reminder|local-command-stdout|local-command-caveat)\b.*?</\1>", " ", prompt, flags=re.S)
+    prompt = " ".join(prompt.split())[:400]
     if prompt:
         extra += ["--title", prompt]
 emit("LINK", ["sessions", "link", sid, "--tool", "claude-code", "--quiet"], extra + ctx)

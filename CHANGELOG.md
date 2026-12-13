@@ -2,6 +2,14 @@
 
 All notable changes to Belay are documented here.
 
+## v1.11.1 - 2026-12-12
+
+### Removed
+- **GitHub Actions CI workflow** -- it duplicated the test suite run before every release and failed on flaky hosted runners. Releases are unchanged.
+
+### Fixed
+- **Session titles skip injected context** -- Claude Code submits background-task notifications and system reminders through `UserPromptSubmit`, and the first of those could become a session's title. The hook now drops those blocks and only titles a session from what the user typed.
+
 ## v1.11.0 - 2026-12-12
 
 ### Added
